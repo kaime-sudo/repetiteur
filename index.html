@@ -90,6 +90,17 @@ canvas{max-width:100%}
 .lock[open]{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center}
 .pin-dots{display:flex;gap:14px;margin:6px 0}.pin-dots i{width:16px;height:16px;border-radius:50%;border:2px solid var(--ink)}.pin-dots i.on{background:var(--ink)}
 .pad{display:grid;grid-template-columns:repeat(3,72px);gap:12px;margin:6px 0}.pad button{height:64px;border-radius:50%;font-size:1.5rem;font-weight:600;background:var(--surface);color:var(--ink);border:1px solid var(--line);cursor:pointer}
+
+/* ===== Minuteur en plein écran ===== */
+body.tfs header,body.tfs .tabs,body.tfs .tfs-hide,body.tfs #mini{display:none!important}
+body.tfs .board:not(.fs-on){display:none!important}
+body.tfs #app{display:block!important;max-width:none;padding-bottom:0}
+body.tfs #app>main{max-width:none;padding:0}
+body.tfs #view>div{padding:0!important;gap:0}
+body.tfs .board.fs-on{min-height:100dvh;border-radius:0;display:grid;align-content:center;gap:28px;padding:24px 20px calc(24px + var(--safe-b))}
+body.tfs .board.fs-on .digits{font-size:clamp(4.5rem,26vw,14rem);text-align:center}
+body.tfs .board.fs-on .text-sm{font-size:1.1rem}
+body.tfs .board.fs-on .chalk-btn{min-height:56px;font-size:1.1rem}
 </style>
 </head>
 <body>
@@ -3026,10 +3037,15 @@ function parseBackup(text) {
   const expenses = (data.expenses || []).filter((e) => e && typeof e.id === 'string' && isDate(e.date)
     && Number.isSafeInteger(e.amount) && e.amount > 0)
     .map((e) => ({ ...e, studentId: ids.has(e.studentId) ? e.studentId : '' }));
+  const hasPeriods = Array.isArray(data.periods);
+  const hasDeadlines = Array.isArray(data.deadlines);
+  const periods = (hasPeriods ? data.periods : []).filter((p) => p && typeof p.id === 'string' && typeof p.name === 'string' && p.name.trim()
+    && isDate(p.start) && isDate(p.end) && p.start <= p.end && Array.isArray(p.levels) && p.levels.length);
+  const deadlines = (hasDeadlines ? data.deadlines : []).filter((d) => d && typeof d.id === 'string' && ids.has(d.studentId) && isDate(d.date));
   const raw = data.students.length + (data.sessions || []).length + (data.payments || []).length
-    + (data.assessments || []).length + (data.expenses || []).length;
-  const kept = students.length + sessions.length + payments.length + assessments.length + expenses.length;
-  return { students, sessions, payments, assessments, expenses, teacher: typeof data.teacher === 'string' ? data.teacher : '', rejected: raw - kept };
+    + (data.assessments || []).length + (data.expenses || []).length + (hasPeriods ? data.periods.length : 0) + (hasDeadlines ? data.deadlines.length : 0);
+  const kept = students.length + sessions.length + payments.length + assessments.length + expenses.length + periods.length + deadlines.length;
+  return { students, sessions, payments, assessments, expenses, periods, deadlines, hasPeriods, hasDeadlines, teacher: typeof data.teacher === 'string' ? data.teacher : '', rejected: raw - kept };
 }
 
 /* --- Export vers l'agenda du téléphone (format iCalendar .ics) ---
@@ -3083,15 +3099,79 @@ function toIcs(students, sessions, reminderMin, now = new Date()) {
 }
 
 /* =====================================================================
+   1b. NIVEAUX, PÉRIODES, COMPOSITIONS ET ÉCHÉANCES
+   ===================================================================== */
+const LEVELS = { primaire: 'Primaire', college: 'Collège', lycee: 'Lycée' };
+const normClass = (c) => String(c || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, '');
+/* Niveau déduit de la classe quand elle est reconnaissable, sinon chaîne vide. */
+function levelOfClass(classe) {
+  const c = normClass(classe);
+  if (/^(cp|ce|cm)/.test(c)) return 'primaire';
+  if (/^[3-6](?:eme|ieme|e)(?![a-z])/.test(c)) return 'college';
+  if (/^(2nde|2nd|seconde|premiere|1ere|1re|tle|terminale)/.test(c)) return 'lycee';
+  return '';
+}
+const levelOf = (s) => (s && LEVELS[s.level] ? s.level : levelOfClass(s?.classe));
+const isCP = (s) => /^cp/.test(normClass(s?.classe));
+/* Moyenne ramenée sur 10 (CP) ou 20 (autres), modifiable élève par élève. */
+const avgOnOf = (s) => (s?.avgOn === 10 || s?.avgOn === 20 ? s.avgOn : (isCP(s) ? 10 : 20));
+/* Épreuves proposées pour une composition du primaire (modifiables à la saisie). */
+const PRIMARY_EPREUVES = {
+  cp: [['Français', 10], ['Dictée', 10], ['Mathématiques', 10], ['Éveil et citoyenneté', 10]],
+  cm: [['Exploitation de texte', 50], ['Dictée', 20], ['Mathématiques', 50], ['Éveil au milieu', 50]],
+};
+const epreuvesOf = (s) => PRIMARY_EPREUVES[isCP(s) ? 'cp' : 'cm'];
+const isComposition = (a) => a.type === 'Composition';
+
+const periodsFor = (level) => (level ? state.periods.filter((p) => (p.levels || []).includes(level)).sort((a, b) => a.start.localeCompare(b.start)) : []);
+const periodOn = (date, level) => periodsFor(level).find((p) => p.start <= date && date <= p.end) || null;
+const periodRange = (p) => `${fmtDate(p.start, { day: 'numeric', month: 'short' })} au ${fmtDate(p.end, { day: 'numeric', month: 'short', year: 'numeric' })}`;
+/* Les 3 trimestres 2026-2027 annoncés par le Ministère le 4 septembre 2026 (source : presse, pas un texte officiel). Modifiables après création. */
+const TRIMESTRES = [['Trimestre 1', '2026-09-14', '2026-12-04'], ['Trimestre 2', '2026-12-07', '2027-03-12'], ['Trimestre 3', '2027-03-15', '2027-06-11']];
+const shiftYear = (iso) => { const d = parseDate(iso); d.setFullYear(d.getFullYear() + 1); return isoDate(d); };
+/* Deux périodes d'un même niveau ne doivent pas se chevaucher. */
+const periodConflict = (p, list = state.periods) => list.find((x) => x.id !== p.id && x.levels.some((l) => p.levels.includes(l)) && x.start <= p.end && p.start <= x.end);
+/* Classe des évaluations dans les périodes d'un niveau ; le reste va dans « Hors période ». */
+function groupByPeriod(evals, level) {
+  const periods = periodsFor(level);
+  return {
+    groups: periods.map((p) => ({ period: p, list: evals.filter((a) => a.date >= p.start && a.date <= p.end) })),
+    outside: evals.filter((a) => !periods.some((p) => a.date >= p.start && a.date <= p.end)),
+  };
+}
+/* Primaire : total des points ÷ total des barèmes, ramené sur 10 ou 20 (le barème de chaque épreuve fait office de coefficient). */
+function compositionStats(s, evals) {
+  const scale = avgOnOf(s);
+  const order = epreuvesOf(s).map((x) => subjectKey(x[0]));
+  const list = evals.filter(isComposition);
+  const { groups, outside } = groupByPeriod(list, 'primaire');
+  const build = (period, items) => {
+    const pts = items.reduce((n, a) => n + a.score, 0);
+    const max = items.reduce((n, a) => n + a.maxScore, 0);
+    return { period, items: items.sort((a, b) => ((order.indexOf(subjectKey(a.subject)) + 100) % 100) - ((order.indexOf(subjectKey(b.subject)) + 100) % 100) || a.subject.localeCompare(b.subject, 'fr')), pts, max, pct: max ? pts / max : 0, avg: max ? (pts / max) * scale : 0 };
+  };
+  const out = groups.filter((g) => g.list.length).map((g) => build(g.period, g.list));
+  if (outside.length) out.push(build(null, outside));
+  return { scale, groups: out };
+}
+
+const DEADLINE_TYPES = ['Devoir', 'Composition'];
+const deadlineTypeFor = (s) => (levelOf(s) === 'primaire' ? 'Composition' : levelOf(s) ? 'Devoir' : '');
+const isOpenDeadline = (d) => !d.done && !d.dismissed;
+const daysUntil = (date) => Math.round((parseDate(date) - parseDate(today())) / 864e5);
+const relDay = (n) => (n === 0 ? "aujourd'hui" : n === 1 ? 'demain' : n > 1 ? `dans ${n} jours` : n === -1 ? 'hier' : `il y a ${-n} jours`);
+const deadlineSubjects = (d, s) => (d.subjects?.length ? d.subjects.join(', ') : (levelOf(s) === 'primaire' ? 'toutes les épreuves' : 'toutes les matières'));
+
+/* =====================================================================
    2. BASE DE DONNÉES (IndexedDB)
    ===================================================================== */
-const ALL_STORES = ['students', 'sessions', 'payments', 'meta', 'recordings', 'audio', 'assessments', 'expenses'];
+const ALL_STORES = ['students', 'sessions', 'payments', 'meta', 'recordings', 'audio', 'assessments', 'expenses', 'periods', 'deadlines'];
 const DB = {
   conn: null,
   open() {
     return new Promise((res, rej) => {
-      // Version 3 : ajout des évaluations et des dépenses.
-      const r = indexedDB.open('RepetiteurDB', 3);
+      // Version 4 : ajout des périodes et des échéances (version 3 : évaluations et dépenses).
+      const r = indexedDB.open('RepetiteurDB', 4);
       r.onupgradeneeded = () => {
         const d = r.result;
         for (const n of ALL_STORES) {
@@ -3139,8 +3219,8 @@ const MODES = ['Cash', 'Orange Money', 'Wave'];
 const DAYS = ['Dimanche', 'Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi'];
 const CLASSES = ['CP1', 'CP2', 'CE1', 'CE2', 'CM1', 'CM2', '6ème', '5ème', '4ème', '3ème', 'Seconde A', 'Seconde C', 'Première A', 'Première C', 'Première D', 'Terminale A', 'Terminale C', 'Terminale D'];
 const state = {
-  students: [], sessions: [], payments: [], recordings: [], assessments: [], expenses: [],
-  teacher: '', lastBackup: null, lastAudioBackup: null, billing: 'apres', sound: 'reveil', reminder: 30,
+  students: [], sessions: [], payments: [], recordings: [], assessments: [], expenses: [], periods: [], deadlines: [],
+  teacher: '', lastBackup: null, lastAudioBackup: null, billing: 'apres', sound: 'reveil', alertMode: 'both', reminder: 30,
   view: 'accueil', planMode: 'jour', planDate: null, finMonth: null, finFilter: '', search: '',
   hide: false, customSubjects: [],
 };
@@ -3170,7 +3250,7 @@ const defaultFinMonth = () => (state.billing === 'apres' ? addMonths(monthOf(tod
 const pill = (status, label) => `<span class="pill pill-${status}">${esc(label)}</span>`;
 
 async function load() {
-  const names = ['students', 'sessions', 'payments', 'recordings', 'assessments', 'expenses'];
+  const names = ['students', 'sessions', 'payments', 'recordings', 'assessments', 'expenses', 'periods', 'deadlines'];
   const res = await Promise.all(names.map(DB.all));
   names.forEach((n, i) => { state[n] = res[i]; });
   state.teacher = (await DB.getMeta('teacher')) || '';
@@ -3179,6 +3259,7 @@ async function load() {
   state.billing = (await DB.getMeta('billing')) || 'apres';
   CONFIG.billing = state.billing;
   state.sound = (await DB.getMeta('sound')) || 'reveil';
+  state.alertMode = (await DB.getMeta('alertMode')) || 'both';
   state.reminder = (await DB.getMeta('reminder')) ?? 30;
   state.customSubjects = (await DB.getMeta('subjects')) || [];
 }
@@ -3284,6 +3365,10 @@ function openStudentForm(existing) {
       <label><span class="field-label">Classe</span><input class="input" name="classe" list="classes" autocomplete="off" value="${esc(s.classe)}"><datalist id="classes">${CLASSES.map((c) => `<option value="${esc(c)}">`).join('')}</datalist></label>
       <label><span class="field-label">Quartier</span><input class="input" name="quartier" autocomplete="off" value="${esc(s.quartier)}"></label>
     </div>
+    <div class="grid grid-cols-2 gap-3">
+      <label><span class="field-label">Niveau</span><select class="input" name="level"><option value="">À définir</option>${Object.entries(LEVELS).map(([k, v]) => `<option value="${k}" ${k === (existing ? levelOf(s) : '') ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+      <label id="avgbox" ${existing && levelOf(s) === 'primaire' ? '' : 'hidden'}><span class="field-label">Moyenne sur</span><select class="input" name="avgOn">${[10, 20].map((n) => `<option value="${n}" ${n === avgOnOf(existing ? s : {}) ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    </div>
     <label><span class="field-label">Téléphone du parent</span><input class="input" name="phone" type="tel" inputmode="tel" autocomplete="off" placeholder="07 00 00 00 00" value="${esc(s.phone)}"><p class="err" data-err="phone"></p></label>
     <div class="grid grid-cols-2 gap-3">
       <label><span class="field-label">Tarif mensuel (FCFA)</span><input class="input" name="fee" inputmode="numeric" autocomplete="off" value="${fee ? esc(formatNumber(fee)) : ''}"><span class="err block" data-err="fee"></span></label>
@@ -3305,6 +3390,13 @@ function openStudentForm(existing) {
   `<div class="grid gap-2" style="width:100%"><button type="submit" class="btn btn-primary">Enregistrer l'élève</button>${fromFiche ? '<button type="button" class="btn" id="st-cancel">Annuler</button>' : ''}</div>`, (d, form) => {
     if (fromFiche) $('#st-cancel', d).onclick = () => openStudent(existing.id, { scroll });
     bindAmount(form.elements.fee);
+    let lvTouched = !!s.level, avTouched = s.avgOn === 10 || s.avgOn === 20;
+    form.elements.level.addEventListener('change', () => { lvTouched = true; $('#avgbox', d).hidden = form.elements.level.value !== 'primaire'; });
+    form.elements.avgOn.addEventListener('change', () => { avTouched = true; });
+    form.elements.classe.addEventListener('input', () => {
+      if (!lvTouched) { const l = levelOfClass(form.elements.classe.value); form.elements.level.value = l; $('#avgbox', d).hidden = l !== 'primaire'; }
+      if (!avTouched) form.elements.avgOn.value = String(isCP({ classe: form.elements.classe.value }) ? 10 : 20);
+    });
     const sums = () => $$('[data-school]', d).forEach((det) => { $('[data-sum]', det).textContent = $$('input:checked', det).map((i) => i.value).join(', ') || 'Aucune'; });
     sums();
     $('#school', d).addEventListener('change', sums);
@@ -3331,6 +3423,7 @@ function openStudentForm(existing) {
       const month = monthOf(today());
       const rec = {
         ...s, id: s.id || uid(), name, classe: f.classe.value.trim(), quartier: f.quartier.value.trim(), phone: f.phone.value.trim(),
+        level: f.level.value, avgOn: f.level.value === 'primaire' ? Number(f.avgOn.value) : undefined,
         dueDay, startMonth: f.startMonth.value, active: s.active ?? true,
         feeHistory: existing ? setFee(s, feeV, month) : [{ from: f.startMonth.value, amount: feeV }],
         schedule: mergeSchedule(s.schedule || [], slots, today()),
@@ -3363,7 +3456,7 @@ function openAssessmentForm(studentId, existing, ctx = {}) {
     <label><span class="field-label">Matière</span><select class="input" name="subject"><option value="">Choisir la matière</option>${subjectChoices(a0.subject).map((x) => `<option ${subjectKey(x) === subjectKey(a0.subject) ? 'selected' : ''}>${esc(x)}</option>`).join('')}<option value="__new">+ Autre matière (à ajouter à la liste)</option></select></label>
     <label id="newsub" hidden><span class="field-label">Nom de la nouvelle matière</span><input class="input" name="newsubject" autocomplete="off" placeholder="Ex. Comptabilité"></label>
     <label><span class="field-label">Chapitre ou compétence (facultatif)</span><input class="input" name="topic" autocomplete="off" placeholder="Ex. Équations du premier degré" value="${esc(a0.topic)}"></label>
-    <label><span class="field-label">Type d'évaluation</span><select class="input" name="type">${['Exercice', 'Devoir', 'Interrogation', 'Test'].map((x) => `<option ${x === a0.type ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
+    <label><span class="field-label">Type d'évaluation</span><select class="input" name="type">${['Exercice', 'Devoir', 'Interrogation', 'Test', ...(a0.type && !['Exercice', 'Devoir', 'Interrogation', 'Test'].includes(a0.type) ? [a0.type] : [])].map((x) => `<option ${x === a0.type ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>
     <div class="grid grid-cols-2 gap-3">
       <label><span class="field-label">Note obtenue</span><input class="input" type="number" name="score" min="0" step="0.25" inputmode="decimal" value="${a0.score ?? ''}"></label>
       <label><span class="field-label">Note maximale</span><input class="input" type="number" name="maxScore" min="0.25" step="0.25" value="${a0.maxScore ?? 20}" inputmode="decimal"></label>
@@ -3411,6 +3504,7 @@ function openAssessmentForm(studentId, existing, ctx = {}) {
         id: a0.id || uid(), studentId: s.id, date: f.date.value, subject, topic: f.topic.value.trim(),
         type: f.type.value, score, maxScore, competencies: a0.competencies || [], comment: f.comment.value.trim(), createdAt: a0.createdAt || Date.now(),
       });
+      if (ctx.deadlineId) await markDeadline(ctx.deadlineId, { done: true });
       await load(); render();
       if (more) {
         openAssessmentForm(s.id, null, { scroll, preset: { date: f.date.value, subject, type: f.type.value, maxScore } });
@@ -3465,33 +3559,337 @@ function sparkline(pcts) {
   const pts = pcts.map((p, i) => `${(i * step).toFixed(1)},${(h - 2 - Math.max(0, Math.min(1, p)) * (h - 4)).toFixed(1)}`).join(' ');
   return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><polyline points="${pts}"/></svg>`;
 }
-function progressionHtml(evals) {
-  const st = subjectStats(evals);
-  if (!st.length) return '';
-  const all = evals.reduce((n, a) => n + a.score / a.maxScore, 0) / evals.length * 20;
-  return `<div><h3 class="font-semibold mb-1">Progression par matière</h3>
-    <p class="text-sm text-muted num mb-1">Moyenne générale ${esc(nf1(all))}/20 sur ${evals.length} évaluation(s)</p>
-    ${st.map((x) => {
-    const t = x.trend === null ? '<span class="text-sm text-muted">Pas assez de notes</span>'
-      : x.trend >= 0.5 ? `<span class="text-sm text-paid">En hausse (+${esc(nf1(x.trend))})</span>`
-        : x.trend <= -0.5 ? `<span class="text-sm text-late">En baisse (${esc(nf1(x.trend))})</span>` : '<span class="text-sm text-muted">Stable</span>';
-    return `<div class="flex justify-between gap-2 items-center py-1 border-b border-line last:border-0"><span class="min-w-0"><span class="block truncate font-semibold">${esc(x.name)}</span>${t}</span><span class="flex items-center gap-2 shrink-0 ${x.avg < 10 ? 'text-late' : 'text-paid'}">${sparkline(x.pcts)}<b class="num">${esc(nf1(x.avg))}/20</b></span></div>`;
-  }).join('')}
-    <p class="text-sm text-muted mt-1">La tendance compare les 3 dernières notes aux précédentes (4 notes minimum).</p></div>
-    `;
+/* Progression : moyenne ramenée sur 20, tendance et mini-courbe, par période (trimestre, semestre…) quand elles sont définies. */
+const statRowsHtml = (st) => st.map((x) => {
+  const t = x.trend === null ? '<span class="text-sm text-muted">Pas assez de notes</span>'
+    : x.trend >= 0.5 ? `<span class="text-sm text-paid">En hausse (+${esc(nf1(x.trend))})</span>`
+      : x.trend <= -0.5 ? `<span class="text-sm text-late">En baisse (${esc(nf1(x.trend))})</span>` : '<span class="text-sm text-muted">Stable</span>';
+  return `<div class="flex justify-between gap-2 items-center py-1 border-b border-line last:border-0"><span class="min-w-0"><span class="block truncate font-semibold">${esc(x.name)}</span>${t}</span><span class="flex items-center gap-2 shrink-0 ${x.avg < 10 ? 'text-late' : 'text-paid'}">${sparkline(x.pcts)}<b class="num">${esc(nf1(x.avg))}/20</b></span></div>`;
+}).join('');
+const meanOn20 = (list) => list.reduce((n, a) => n + a.score / a.maxScore, 0) / list.length * 20;
+function progressionHtml(evals, s) {
+  if (!evals.length) return '';
+  const level = levelOf(s);
+  const periods = level && level !== 'primaire' ? periodsFor(level) : [];
+  if (!periods.length) {
+    return `<div><h3 class="font-semibold mb-1">Progression par matière</h3>
+    <p class="text-sm text-muted num mb-1">Moyenne générale ${esc(nf1(meanOn20(evals)))}/20 sur ${evals.length} évaluation(s)</p>
+    ${statRowsHtml(subjectStats(evals))}
+    <p class="text-sm text-muted mt-1">La tendance compare les 3 dernières notes aux précédentes (4 notes minimum).${level ? ' Définis les périodes dans Paramètres pour voir les moyennes par trimestre.' : ' Choisis le niveau de l\'élève (Modifier) pour voir les moyennes par période.'}</p></div>`;
+  }
+  const { groups, outside } = groupByPeriod(evals, level);
+  const t = today();
+  const items = groups.map((g) => ({ title: g.period.name, sub: periodRange(g.period), list: g.list, cur: g.period.start <= t && t <= g.period.end }));
+  if (outside.length) items.push({ title: 'Hors période', sub: 'Notes en dehors des périodes définies', list: outside, cur: false });
+  const shown = items.filter((i) => i.list.length || i.cur).reverse();
+  const openIdx = Math.max(0, shown.findIndex((i) => i.cur && i.list.length) >= 0 ? shown.findIndex((i) => i.cur && i.list.length) : shown.findIndex((i) => i.list.length));
+  return `<div><h3 class="font-semibold mb-1">Moyennes par période</h3>
+    ${shown.map((i, k) => `<details class="border-b border-line" ${k === openIdx ? 'open' : ''}><summary class="min-h-[44px] flex items-center justify-between gap-2 cursor-pointer"><span class="min-w-0"><span class="font-semibold block truncate">${esc(i.title)}${i.cur ? ' (en cours)' : ''}</span><span class="text-sm text-muted block truncate">${esc(i.sub)}</span></span><b class="num shrink-0 ${i.list.length && meanOn20(i.list) < 10 ? 'text-late' : 'text-paid'}">${i.list.length ? `${esc(nf1(meanOn20(i.list)))}/20` : '–'}</b></summary>
+      ${i.list.length ? `<p class="text-sm text-muted num mb-1">Moyenne générale sur ${i.list.length} évaluation(s)</p>${statRowsHtml(subjectStats(i.list))}` : '<p class="text-sm text-muted py-1">Aucune évaluation pour le moment.</p>'}</details>`).join('')}
+    <p class="text-sm text-muted mt-1">Moyenne simple des notes ramenées sur 20, sans coefficient. La tendance compare les 3 dernières notes aux précédentes (4 notes minimum).</p></div>`;
+}
+
+/* Primaire : seules les compositions comptent. Moyenne = total des points ÷ total des barèmes, ramené sur 10 ou 20. */
+function compositionsHtml(s, evals) {
+  const { scale, groups } = compositionStats(s, evals);
+  const old = evals.filter((a) => !isComposition(a)).sort((a, b) => b.date.localeCompare(a.date));
+  let evo = '';
+  if (groups.length > 1) {
+    const d = groups.at(-1).avg - groups.at(-2).avg;
+    const th = scale / 40;
+    evo = `<p class="flex items-center justify-between gap-2 text-sm"><span class="${d >= th ? 'text-paid' : d <= -th ? 'text-late' : 'text-muted'}">${d >= th ? `En hausse (+${esc(nf1(d))})` : d <= -th ? `En baisse (${esc(nf1(d))})` : 'Stable'} depuis la composition précédente</span><span class="shrink-0">${sparkline(groups.map((g) => g.pct))}</span></p>`;
+  }
+  return `<div><h3 class="font-semibold mb-1">Compositions (${groups.length})</h3>
+    <p class="text-sm text-muted mb-1">Moyenne sur ${scale} : total des points ÷ total des barèmes.</p>${evo}
+    ${[...groups].reverse().map((g, k) => `<details class="border-b border-line" ${k === 0 ? 'open' : ''}><summary class="min-h-[44px] flex items-center justify-between gap-2 cursor-pointer"><span class="min-w-0"><span class="font-semibold block truncate">${esc(g.period ? g.period.name : 'Hors période')}</span><span class="text-sm text-muted block truncate">${esc(dayShort(g.items[0].date))}</span></span><b class="num shrink-0 ${g.avg < scale / 2 ? 'text-late' : 'text-paid'}">${esc(nf1(g.avg))}/${scale}</b></summary>
+      <div class="py-1 grid gap-1">${g.items.map((a) => `<p class="flex justify-between gap-2"><span class="min-w-0 break-words">${esc(a.subject)}</span><b class="num shrink-0">${esc(nf1(a.score))}/${esc(nf1(a.maxScore))}</b></p>`).join('')}
+        <p class="text-sm text-muted num">Total ${esc(nf1(g.pts))} / ${esc(nf1(g.max))}</p>
+        <button type="button" class="btn w-full mt-1" data-act="composition-edit" data-id="${esc(s.id)}" data-period="${esc(g.period?.id || '')}" data-date="${esc(g.items[0].date)}">Modifier cette composition</button></div></details>`).join('') || '<p class="text-muted">Aucune composition saisie.</p>'}
+    <button type="button" class="btn w-full mt-2" data-act="composition-new" data-id="${esc(s.id)}">${icon('plus')}Nouvelle composition</button>
+    ${groups.length ? `<button type="button" class="btn w-full mt-2" data-act="progress-report" data-id="${esc(s.id)}">Rapport PDF pour les parents</button>` : ''}
+    ${old.length ? `<details class="border-t border-line mt-2"><summary class="min-h-[44px] flex items-center justify-between gap-2 cursor-pointer"><span class="font-semibold">Anciennes notes (non comptées)</span><span class="text-sm text-muted">${old.length}</span></summary>
+      <p class="text-sm text-muted">Au primaire, seules les compositions comptent : ces notes sont conservées mais exclues des moyennes.</p>
+      ${old.map((x) => `<button type="button" class="w-full text-left py-2 border-t border-line" data-act="assessment-open" data-id="${esc(x.id)}"><span class="text-sm text-muted block">${esc(dayShort(x.date))}, ${esc(x.subject)}, ${esc(x.type)}</span><b class="num">${esc(nf1(x.score))}/${esc(nf1(x.maxScore))}</b></button>`).join('')}</details>` : ''}</div>`;
+}
+
+/* Saisie (ou modification) d'une composition : une ligne par épreuve, barème modifiable. */
+function openCompositionForm(studentId, ctx = {}) {
+  const s = student(studentId);
+  if (!s) return;
+  const scroll = ctx.scroll ?? ($('#sheet .sheet-body')?.scrollTop || 0);
+  const t = today();
+  const periods = periodsFor('primaire').filter((p) => p.start <= t);
+  const mine = state.assessments.filter((a) => a.studentId === s.id && isComposition(a));
+  const orphans = mine.filter((a) => !periodsFor('primaire').some((p) => a.date >= p.start && a.date <= p.end));
+  const wantOrphan = ctx.period === '' && ctx.date && orphans.some((a) => a.date === ctx.date);
+  if (!periods.length && !wantOrphan) {
+    openSheet('Nouvelle composition', `<p>Aucune composition n'est ouverte à ce jour. Crée d'abord les compositions de l'année dans Paramètres, section « Périodes de l'année ».</p>`,
+      '<button type="button" class="btn" data-close>Fermer</button><button type="button" class="btn btn-primary" data-act="go-settings">Ouvrir les paramètres</button>');
+    return;
+  }
+  const on = avgOnOf(s);
+  const linesFor = (pid) => {
+    if (pid === '') return orphans.filter((a) => a.date === (ctx.date || ''));
+    const p = periods.find((x) => x.id === pid);
+    return p ? mine.filter((a) => a.date >= p.start && a.date <= p.end) : [];
+  };
+  const p0 = ctx.period !== undefined && ctx.period !== '' ? periods.find((p) => p.id === ctx.period)
+    : wantOrphan ? null : (periodOn(ctx.date || t, 'primaire') && periods.find((p) => p.id === periodOn(ctx.date || t, 'primaire').id)) || periods.at(-1);
+  const startPid = wantOrphan ? '' : (p0 || periods.at(-1)).id;
+  const row = (l) => `<div data-line data-id="${esc(l.id || '')}" style="display:grid;grid-template-columns:minmax(0,1fr) 4.6rem 1rem 4.2rem;gap:.4rem;align-items:center">
+    ${l.custom ? `<input class="input" data-f="name" placeholder="Épreuve" autocomplete="off" aria-label="Nom de l'épreuve" value="${esc(l.name)}">` : `<span class="font-semibold break-words" data-name>${esc(l.name)}</span>`}
+    <input class="input num" style="padding:10px 4px;text-align:center" data-f="score" inputmode="decimal" autocomplete="off" aria-label="Note, ${esc(l.name || 'épreuve')}" value="${l.score ?? ''}">
+    <span class="text-muted text-center" aria-hidden="true">/</span>
+    <input class="input num" style="padding:10px 4px;text-align:center" data-f="max" inputmode="decimal" autocomplete="off" aria-label="Barème, ${esc(l.name || 'épreuve')}" value="${l.max}"></div>`;
+  const rowsFor = (pid) => {
+    const ex = linesFor(pid);
+    const used = new Set();
+    const out = epreuvesOf(s).map(([name, max]) => {
+      const e = ex.find((a) => subjectKey(a.subject) === subjectKey(name));
+      if (e) used.add(e.id);
+      return { id: e?.id, name, max: e ? e.maxScore : max, score: e?.score };
+    });
+    ex.filter((a) => !used.has(a.id)).forEach((a) => out.push({ id: a.id, name: a.subject, max: a.maxScore, score: a.score, custom: false }));
+    return out;
+  };
+  const dateFor = (pid) => {
+    const ex = linesFor(pid);
+    if (ex.length) return ex[0].date;
+    const p = periods.find((x) => x.id === pid);
+    if (ctx.date && (!p || (ctx.date >= p.start && ctx.date <= p.end))) return ctx.date;
+    if (!p) return t;
+    return t < p.start ? p.start : t > p.end ? p.end : t;
+  };
+  openSheet(`Composition de ${s.name}`, `
+    <label><span class="field-label">Composition</span><select class="input" name="period">${wantOrphan ? `<option value="" ${startPid === '' ? 'selected' : ''}>Hors période</option>` : ''}${periods.map((p) => `<option value="${esc(p.id)}" ${p.id === startPid ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+    <label><span class="field-label">Date de la composition</span><input class="input" type="date" name="date" max="${t}" value="${esc(dateFor(startPid))}"></label>
+    <div id="cp-lines" class="grid gap-2"></div>
+    <button type="button" class="btn" id="cp-add">${icon('plus')}Ajouter une épreuve</button>
+    <p class="font-semibold num" id="cp-total" aria-live="polite"></p>
+    <p class="text-sm text-muted">Laisse la note vide pour une épreuve non passée. La moyenne est ramenée sur ${on}.</p>
+    <p class="err" data-err="x"></p>`,
+  `<div class="grid gap-2" style="width:100%"><button type="submit" class="btn btn-primary">Enregistrer la composition</button>
+    <button type="button" class="btn btn-danger" id="cp-del" hidden>Supprimer cette composition</button>
+    <button type="button" class="btn" id="cp-cancel">Annuler</button></div>`, (d, form) => {
+    const f = form.elements;
+    const box = $('#cp-lines', d);
+    const num = (v) => Number(String(v).replace(',', '.').trim());
+    const fill = (pid) => {
+      box.innerHTML = rowsFor(pid).map(row).join('');
+      $('#cp-del', d).hidden = !linesFor(pid).length;
+      total();
+    };
+    const read = () => $$('[data-line]', box).map((r) => ({
+      id: r.dataset.id || '', custom: !!$('[data-f=name]', r),
+      name: ($('[data-f=name]', r)?.value ?? $('[data-name]', r).textContent).trim(),
+      score: $('[data-f=score]', r).value.trim(), max: $('[data-f=max]', r).value.trim(),
+    }));
+    function total() {
+      let pts = 0, max = 0;
+      read().forEach((l) => { const sc = num(l.score), mx = num(l.max); if (l.score !== '' && Number.isFinite(sc) && Number.isFinite(mx) && mx > 0 && sc >= 0 && sc <= mx) { pts += sc; max += mx; } });
+      $('#cp-total', d).textContent = max ? `Total ${nf1(pts)} / ${nf1(max)}, moyenne ${nf1(pts / max * on)}/${on}` : '';
+    }
+    fill(startPid);
+    f.period.addEventListener('change', () => { fill(f.period.value); if (f.period.value !== '') f.date.value = dateFor(f.period.value); });
+    box.addEventListener('input', total);
+    $('#cp-add', d).onclick = () => { box.insertAdjacentHTML('beforeend', row({ id: '', name: '', max: 10, custom: true })); $('[data-line]:last-child [data-f=name]', box).focus(); };
+    const back = () => openStudent(s.id, { scroll });
+    $('#cp-cancel', d).onclick = back;
+    $('#cp-del', d).onclick = async () => {
+      const gone = linesFor(f.period.value);
+      await DB.batch((o) => gone.forEach((a) => o('assessments').delete(a.id)));
+      await load(); render(); back();
+      toast('Composition supprimée.', { label: 'Annuler', run: async () => {
+        await DB.batch((o) => gone.forEach((a) => o('assessments').put(a)));
+        await load(); render();
+        if ($('#sheet').open && $('#sheet-title')?.textContent === s.name) openStudent(s.id, { scroll });
+        toast('Composition restaurée.');
+      } });
+    };
+    form.addEventListener('submit', async () => {
+      const err = $('[data-err=x]', d);
+      err.textContent = '';
+      const pid = f.period.value;
+      const p = periods.find((x) => x.id === pid);
+      const date = f.date.value;
+      if (!isDate(date) || date > t) { err.textContent = 'Choisis une date valide, pas dans le futur.'; return; }
+      if (p && (date < p.start || date > p.end)) { err.textContent = `La date doit être comprise entre le ${dayShort(p.start)} et le ${dayShort(p.end)} (${p.name}).`; return; }
+      const lines = read();
+      const seen = new Set();
+      const writes = [];
+      for (const l of lines) {
+        const filled = l.score !== '';
+        if (!filled && !l.id) continue;
+        if (!filled) { writes.push({ del: l.id }); continue; }
+        const sc = num(l.score), mx = num(l.max);
+        if (!l.name) { err.textContent = 'Donne un nom à chaque épreuve saisie.'; return; }
+        if (!Number.isFinite(sc) || !Number.isFinite(mx) || mx <= 0 || sc < 0 || sc > mx) { err.textContent = `${l.name} : la note doit être comprise entre 0 et le barème.`; return; }
+        const k = subjectKey(l.name);
+        if (seen.has(k)) { err.textContent = `L'épreuve « ${l.name} » apparaît deux fois.`; return; }
+        seen.add(k);
+        writes.push({ id: l.id, name: l.name, sc, mx });
+      }
+      if (!writes.some((w) => !w.del)) { err.textContent = 'Saisis au moins une note.'; return; }
+      await DB.batch((o) => {
+        for (const w of writes) {
+          if (w.del) { o('assessments').delete(w.del); continue; }
+          const old = w.id ? state.assessments.find((a) => a.id === w.id) : null;
+          o('assessments').put({ competencies: [], comment: '', topic: '', ...old, id: w.id || uid(), studentId: s.id, date, subject: w.name, type: 'Composition', score: w.sc, maxScore: w.mx, createdAt: old?.createdAt || Date.now() });
+        }
+      });
+      if (ctx.deadlineId) await markDeadline(ctx.deadlineId, { done: true });
+      await load(); render(); back();
+      toast('Composition enregistrée.');
+    });
+  });
+}
+
+/* ===== Échéances : devoirs et compositions à venir ===== */
+async function markDeadline(id, patch) {
+  const d = state.deadlines.find((x) => x.id === id);
+  if (!d) return;
+  await DB.put('deadlines', { ...d, ...patch });
+  await load();
+}
+const openDeadlines = (studentId) => state.deadlines.filter((d) => isOpenDeadline(d) && (!studentId || d.studentId === studentId));
+const upcomingDeadlines = (studentId) => openDeadlines(studentId).filter((d) => d.date >= today()).sort((a, b) => a.date.localeCompare(b.date));
+const pendingDeadlines = (studentId) => openDeadlines(studentId).filter((d) => d.date < today()).sort((a, b) => a.date.localeCompare(b.date));
+function deadlineRowHtml(d, from) {
+  const s = student(d.studentId);
+  const n = daysUntil(d.date);
+  return `<div class="py-2 border-b border-line last:border-0 grid gap-1.5">
+    <button type="button" class="text-left" data-act="deadline-open" data-id="${esc(d.id)}" data-from="${from}">
+      <span class="flex justify-between gap-2 items-baseline"><b class="min-w-0 break-words">${from === 'dash' ? `${esc(s?.name)}, ` : ''}${esc(d.type)}</b><span class="text-sm font-semibold shrink-0 ${n < 0 ? 'text-late' : ''}">${esc(dayShort(d.date))}, ${esc(relDay(n))}</span></span>
+      <span class="text-sm text-muted block">${esc(deadlineSubjects(d, s))}</span>
+      ${d.note ? `<span class="text-sm block break-words">${esc(d.note)}</span>` : ''}</button>
+    ${n < 0 ? `<div class="grid grid-cols-2 gap-1.5"><button type="button" class="btn !px-1 text-sm btn-primary" data-act="deadline-grade" data-id="${esc(d.id)}">Saisir la note</button><button type="button" class="btn !px-1 text-sm" data-act="deadline-dismiss" data-id="${esc(d.id)}" data-from="${from}">Écarter</button></div>` : ''}</div>`;
+}
+function deadlinesHtml(s) {
+  const list = [...pendingDeadlines(s.id), ...upcomingDeadlines(s.id)];
+  return `<div><h3 class="font-semibold mb-1">Évaluations à venir</h3>
+    ${list.map((d) => deadlineRowHtml(d, 'fiche')).join('') || '<p class="text-muted">Aucune évaluation prévue.</p>'}
+    <button type="button" class="btn w-full mt-2" data-act="deadline-new" data-id="${esc(s.id)}">${icon('plus')}Ajouter une évaluation à venir</button></div>`;
+}
+/* Rappel sur la carte de séance : devoir ou composition dans les 14 jours suivants. */
+function deadlineFocusHtml(st, date) {
+  if (!st) return '';
+  const list = openDeadlines(st.id).filter((d) => d.date >= date && d.date <= addDays(date, 14)).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 2);
+  if (!list.length) return '';
+  return `<div class="text-sm grid gap-0.5 border-l-2 pl-2" style="border-color:var(--gold)">${list.map((d) => `<p><b>À préparer :</b> ${esc(d.type.toLowerCase())} du ${esc(dayShort(d.date))} (${esc(relDay(daysUntil(d.date)))}), ${esc(deadlineSubjects(d, st))}${d.note ? `. ${esc(d.note)}` : ''}</p>`).join('')}</div>`;
+}
+function openDeadlineForm(studentId, existing, ctx = {}) {
+  const d0 = existing || {};
+  const fromFiche = ctx.from === 'fiche';
+  const scroll = fromFiche ? ($('#sheet .sheet-body')?.scrollTop || 0) : 0;
+  const fixedId = studentId || d0.studentId || '';
+  const list = activeStudents();
+  if (!fixedId && !list.length) { toast("Ajoute d'abord un élève."); return; }
+  let sid = fixedId || list[0].id;
+  const subjectsBox = () => {
+    const st = student(sid);
+    const base = levelOf(st) === 'primaire' ? epreuvesOf(st).map((x) => x[0]) : subjectChoices();
+    (d0.subjects || []).forEach((x) => { if (!base.some((y) => subjectKey(y) === subjectKey(x))) base.push(x); });
+    const all = existing && d0.studentId === sid ? !(d0.subjects || []).length : levelOf(st) === 'primaire';
+    return `<label class="flex items-center gap-3 min-h-[44px]"><input type="checkbox" name="all" style="width:22px;height:22px" ${all ? 'checked' : ''}><span class="font-semibold">${levelOf(st) === 'primaire' ? 'Toutes les épreuves' : 'Toutes les matières'}</span></label>
+      <div id="sub-list" class="grid gap-1">${base.map((x) => `<label class="flex items-center gap-3 min-h-[40px]"><input type="checkbox" data-sub style="width:20px;height:20px" value="${esc(x)}" ${(d0.subjects || []).some((y) => subjectKey(y) === subjectKey(x)) && existing && d0.studentId === sid ? 'checked' : ''}><span>${esc(x)}</span></label>`).join('')}</div>`;
+  };
+  const typeBox = () => {
+    const st = student(sid);
+    const forced = deadlineTypeFor(st);
+    return forced ? `<p class="text-sm text-muted">Type : ${forced === 'Composition' ? 'composition (primaire)' : 'devoir'}.</p>`
+      : `<label><span class="field-label">Type</span><select class="input" name="type">${DEADLINE_TYPES.map((x) => `<option ${x === d0.type ? 'selected' : ''}>${x}</option>`).join('')}</select></label>`;
+  };
+  openSheet(existing ? "Modifier l'évaluation à venir" : 'Évaluation à venir', `
+    ${fixedId ? `<p class="font-semibold">${esc(student(fixedId)?.name)}</p>` : `<label><span class="field-label">Élève</span><select class="input" name="studentId">${list.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}</select></label>`}
+    <label><span class="field-label">Date</span><input class="input" type="date" name="date" value="${esc(d0.date || '')}"></label>
+    <div id="type-box">${typeBox()}</div>
+    <fieldset class="grid gap-1"><legend class="field-label">Matières à préparer</legend><div id="subs">${subjectsBox()}</div></fieldset>
+    <label><span class="field-label">Note (chapitres à revoir, facultatif)</span><textarea class="input" name="note" rows="3" maxlength="300" placeholder="Ex. Chapitres 3 et 4, fractions">${esc(d0.note)}</textarea></label>
+    <p class="err" data-err="x"></p>`,
+  `<div class="grid gap-2" style="width:100%"><button type="submit" class="btn btn-primary">Enregistrer</button>
+    ${existing ? '<button type="button" class="btn" id="dl-dup">Dupliquer pour d\'autres élèves</button><button type="button" class="btn btn-danger" id="dl-del">Supprimer</button>' : ''}
+    <button type="button" class="btn" id="dl-cancel">Annuler</button></div>`, (d, form) => {
+    const f = form.elements;
+    const back = () => { if (fromFiche) openStudent(sid, { scroll }); else closeSheet(); };
+    $('#dl-cancel', d).onclick = back;
+    const syncAll = () => { $$('[data-sub]', d).forEach((c) => { c.disabled = f.all.checked; }); };
+    const bindSubs = () => { f.all.addEventListener('change', syncAll); syncAll(); };
+    bindSubs();
+    if (f.studentId) f.studentId.addEventListener('change', () => {
+      sid = f.studentId.value;
+      $('#type-box', d).innerHTML = typeBox();
+      $('#subs', d).innerHTML = subjectsBox();
+      bindSubs();
+    });
+    if (existing) {
+      $('#dl-dup', d).onclick = () => openDeadlineDuplicate(d0.id, ctx);
+      $('#dl-del', d).onclick = async () => {
+        await DB.del('deadlines', d0.id);
+        await load(); render(); back();
+        toast('Évaluation à venir supprimée.', { label: 'Annuler', run: async () => {
+          await DB.put('deadlines', d0); await load(); render();
+          if ($('#sheet').open && $('#sheet-title')?.textContent === student(d0.studentId)?.name) openStudent(d0.studentId, { scroll });
+          toast('Évaluation à venir restaurée.');
+        } });
+      };
+    }
+    if (!existing) f.date.focus();
+    form.addEventListener('submit', async () => {
+      const err = $('[data-err=x]', d);
+      err.textContent = '';
+      if (!isDate(f.date.value)) { err.textContent = 'Choisis la date.'; return; }
+      const subjects = f.all.checked ? [] : $$('[data-sub]:checked', d).map((c) => c.value);
+      if (!f.all.checked && !subjects.length) { err.textContent = 'Coche « Toutes » ou au moins une matière.'; return; }
+      const st = student(sid);
+      const rec = {
+        ...d0, id: d0.id || uid(), studentId: sid, date: f.date.value,
+        type: deadlineTypeFor(st) || f.type?.value || 'Devoir', subjects, note: f.note.value.trim(),
+        done: d0.done && d0.date === f.date.value ? true : false, dismissed: false, createdAt: d0.createdAt || Date.now(),
+      };
+      await DB.put('deadlines', rec);
+      await load(); render(); back();
+      toast(existing ? 'Évaluation à venir modifiée.' : 'Évaluation à venir ajoutée.', existing ? undefined : { label: 'Dupliquer', run: () => openDeadlineDuplicate(rec.id, { from: 'dash' }) });
+    });
+  });
+}
+function openDeadlineDuplicate(id, ctx = {}) {
+  const d = state.deadlines.find((x) => x.id === id);
+  if (!d) return;
+  const others = activeStudents().filter((s) => s.id !== d.studentId);
+  if (!others.length) { toast("Il n'y a pas d'autre élève."); return; }
+  openSheet("Dupliquer pour d'autres élèves", `<p>${esc(d.type)} du ${esc(dayShort(d.date))}, ${esc(deadlineSubjects(d, student(d.studentId)))}.</p>
+    <fieldset class="grid gap-1"><legend class="field-label">Élèves concernés</legend>${others.map((s) => `<label class="flex items-center gap-3 min-h-[44px]"><input type="checkbox" data-dup style="width:22px;height:22px" value="${esc(s.id)}"><span>${esc(s.name)}${s.classe ? `, ${esc(s.classe)}` : ''}</span></label>`).join('')}</fieldset>
+    <p class="err" data-err="x"></p>`,
+  '<button type="button" class="btn" data-close>Annuler</button><button type="submit" class="btn btn-primary">Créer les copies</button>', (dlg, form) => {
+    form.addEventListener('submit', async () => {
+      const ids = $$('[data-dup]:checked', dlg).map((c) => c.value);
+      if (!ids.length) { $('[data-err=x]', dlg).textContent = 'Coche au moins un élève.'; return; }
+      await DB.batch((o) => ids.forEach((sid2) => o('deadlines').put({ ...d, id: uid(), studentId: sid2, type: deadlineTypeFor(student(sid2)) || d.type, done: false, dismissed: false, createdAt: Date.now() })));
+      closeSheet(); await load(); render();
+      toast(`${ids.length} copie${ids.length > 1 ? 's' : ''} créée${ids.length > 1 ? 's' : ''}.`);
+    });
+  });
+}
+/* Après la date : saisie de la note, formulaire pré-rempli. */
+function gradeDeadline(id) {
+  const d = state.deadlines.find((x) => x.id === id);
+  const s = d && student(d.studentId);
+  if (!s) return;
+  if (levelOf(s) === 'primaire') openCompositionForm(s.id, { date: d.date, deadlineId: d.id, scroll: 0 });
+  else openAssessmentForm(s.id, null, { scroll: 0, deadlineId: d.id, preset: { date: d.date, type: d.type === 'Composition' ? 'Devoir' : d.type, subject: d.subjects?.[0] || '', maxScore: 20 } });
 }
 function openStudent(id, ctx = {}) {
   const s = student(id);
   const m = defaultFinMonth();
   const st = monthStatus(s, state.payments, m, today());
   const makeups = toMakeUp(state.sessions, id);
-  const notes = state.sessions.filter((x) => x.studentId === id && x.note).sort((a, b) => b.date.localeCompare(a.date)).slice(0, 10);
+  const notes = state.sessions.filter((x) => x.studentId === id && x.note).sort((a, b) => b.date.localeCompare(a.date));
   const allEvals = state.assessments.filter((a) => a.studentId === id);
   const archived = s.active === false;
   const costs = state.expenses.filter((x) => x.studentId === id && monthOf(x.date) === m).reduce((n, x) => n + x.amount, 0);
   const net = st.paid - costs;
   openSheet(s.name, `
-    <p class="text-muted">${esc([s.classe, s.quartier].filter(Boolean).join(', '))}</p>
+    <p class="text-muted">${esc([s.classe, levelOf(s) ? LEVELS[levelOf(s)] : 'niveau à définir', s.quartier].filter(Boolean).join(', '))}</p>
     ${contactButtons(s)}
     <div class="flex justify-between gap-2 items-center"><div class="min-w-0"><p class="font-semibold">${esc(monthLong(m))}</p><p class="text-sm text-muted num">${esc(mn(st.paid))} / ${esc(mm(st.due))}, échéance le ${esc(fmtDate(st.dueOn, { day: 'numeric', month: 'long' }))}</p></div>${pill(st.status, STATUS_LABEL[st.status])}</div>
     <div><h3 class="font-semibold mb-1">Rentabilité, ${esc(monthLong(m))}</h3>
@@ -3501,8 +3899,13 @@ function openStudent(id, ctx = {}) {
     <div><h3 class="font-semibold mb-1">Horaires fixes</h3>${openSlots(s).map((x) => `<p>${esc(slotText(x))}</p>`).join('') || '<p class="text-muted">Aucun</p>'}</div>
     <div><h3 class="font-semibold mb-1">Emploi du temps à l'école</h3>${[1, 2, 3, 4, 5, 6].filter((wd) => schoolOfDay(s, wd).length).map((wd) => `<p><b>${DAYS[wd]}</b> : ${esc(schoolOfDay(s, wd).join(', '))}</p>`).join('') || '<p class="text-muted">Non renseigné. Ajoute-le en modifiant l\'élève.</p>'}</div>
     <div><h3 class="font-semibold mb-1">À rattraper (${makeups.length})</h3>${makeups.map((x) => `<div class="flex justify-between items-center gap-2 py-1"><span>${esc(dayShort(x.date))}</span><button type="button" class="btn" data-act="makeup-plan" data-id="${esc(x.id)}">Planifier</button></div>`).join('') || '<p class="text-muted">Rien à rattraper.</p>'}</div>
-    <div><h3 class="font-semibold mb-1">Cahier de texte</h3>${notes.map((x) => `<p class="py-1 border-b border-line last:border-0"><span class="text-sm text-muted block">${esc(dayShort(x.date))}</span>${esc(x.note)}</p>`).join('') || '<p class="text-muted">Aucune note pour le moment.</p>'}</div>
-    ${progressionHtml(allEvals)}${assessmentsHtml(id, allEvals, ctx.open)}
+    ${deadlinesHtml(s)}
+    <div><h3 class="font-semibold mb-1">Cahier de texte${notes.length ? ` (${notes.length})` : ''}</h3>${(() => {
+    const row = (x) => `<button type="button" class="w-full text-left py-1 border-b border-line last:border-0" data-act="note" data-from="fiche" data-id="${esc(x.id)}"><span class="text-sm text-muted block">${esc(dayShort(x.date))}</span><span class="break-words">${esc(x.note)}</span></button>`;
+    if (!notes.length) return '<p class="text-muted">Aucun résumé pour le moment. Ajoute-les depuis le Planning.</p>';
+    return `${notes.slice(0, 3).map(row).join('')}${notes.length > 3 ? `<details class="mt-1"><summary class="min-h-[44px] flex items-center cursor-pointer link">Voir les ${notes.length - 3} autres résumés</summary>${notes.slice(3).map(row).join('')}</details>` : ''}<p class="text-sm text-muted mt-1">Touche un résumé pour le modifier ou le supprimer.</p>`;
+  })()}</div>
+    ${levelOf(s) === 'primaire' ? compositionsHtml(s, allEvals) : `${progressionHtml(allEvals, s)}${assessmentsHtml(id, allEvals, ctx.open)}`}
     ${recList(id)}
     <div class="grid gap-2">${archived
     ? `<button type="button" class="btn" data-act="student-restore" data-id="${esc(id)}">Réactiver l'élève</button><button type="button" class="btn btn-danger" data-act="student-delete" data-id="${esc(id)}">Supprimer définitivement</button>`
@@ -3538,6 +3941,7 @@ function deleteStudentForm(id) {
         state.payments.filter((x) => x.studentId === id).forEach((x) => o('payments').delete(x.id));
         state.assessments.filter((x) => x.studentId === id).forEach((x) => o('assessments').delete(x.id)); // CORRECTION : plus d'évaluations orphelines
         state.expenses.filter((x) => x.studentId === id).forEach((x) => o('expenses').put({ ...x, studentId: '' })); // la dépense reste, elle n'est plus liée
+        state.deadlines.filter((x) => x.studentId === id).forEach((x) => o('deadlines').delete(x.id));
         recsOf(id).forEach((x) => { o('recordings').delete(x.id); o('audio').delete(x.id); });
       });
       closeSheet(); await load(); render(); toast('Élève supprimé.');
@@ -3595,6 +3999,7 @@ function sessionCard(s) {
     ${s.waived ? '<p class="text-sm text-muted">Sans rattrapage.</p>' : ''}
     ${s.note ? `<p class="text-sm border-l-2 border-line pl-2 break-words">${esc(s.note)}</p>` : ''}
     ${['prevue', 'effectuee'].includes(s.status) ? focusHtml(st, s.date) : ''}
+    ${s.status === 'prevue' ? deadlineFocusHtml(st, s.date) : ''}
     ${extra}
     <div class="flex flex-wrap gap-x-4">
       <button type="button" class="link text-sm" data-act="note" data-id="${esc(s.id)}">${s.note ? 'Modifier le résumé' : 'Ajouter un résumé'}</button>
@@ -3680,15 +4085,39 @@ function openMakeupForm(id, mode) {
     });
   });
 }
-function openNote(id) {
+function openNote(id, ctx = {}) {
   const s = findSession(id);
-  openSheet('Résumé de la séance', `<p>${esc(student(s.studentId)?.name)}, ${esc(dayShort(s.date))}</p>
+  if (!s) return;
+  const sid = s.studentId;
+  const fromFiche = ctx.from === 'fiche';
+  const scroll = fromFiche ? ($('#sheet .sheet-body')?.scrollTop || 0) : 0;
+  openSheet('Résumé de la séance', `<p>${esc(student(sid)?.name)}, ${esc(dayShort(s.date))}</p>
     <label><span class="field-label">Cahier de texte</span><textarea class="input" name="note" rows="3" maxlength="300" placeholder="Ex 3 p.45, revoir les fractions">${esc(s.note)}</textarea></label>`,
-  '<button type="submit" class="btn btn-primary">Enregistrer le résumé</button>', (d, form) => {
+  `<div class="grid gap-2" style="width:100%"><button type="submit" class="btn btn-primary">Enregistrer le résumé</button>
+    ${s.note ? '<button type="button" class="btn btn-danger" id="nt-del">Supprimer ce résumé</button>' : ''}
+    ${fromFiche ? '<button type="button" class="btn" id="nt-cancel">Annuler</button>' : ''}</div>`, (d, form) => {
     form.elements.note.focus();
+    const finish = async () => {
+      if (!fromFiche) closeSheet();
+      await load(); render();
+      if (fromFiche) openStudent(sid, { scroll });
+    };
+    if (fromFiche) $('#nt-cancel', d).onclick = () => openStudent(sid, { scroll });
+    if (s.note) $('#nt-del', d).onclick = async () => {
+      const before = s.note;
+      await saveSession(s, { note: '' });
+      await finish();
+      toast('Résumé supprimé.', { label: 'Annuler', run: async () => {
+        await saveSession(findSession(id) || s, { note: before });
+        await load(); render();
+        if ($('#sheet').open && $('#sheet-title')?.textContent === student(sid)?.name) openStudent(sid, { scroll });
+        toast('Résumé restauré.');
+      } });
+    };
     form.addEventListener('submit', async () => {
       await saveSession(s, { note: form.elements.note.value.trim() });
-      closeSheet(); await load(); render(); toast('Résumé enregistré.');
+      await finish();
+      toast('Résumé enregistré.');
     });
   });
 }
@@ -4110,11 +4539,92 @@ function reportPdf(s, from, to, withComments) {
   }
   return doc.output('blob');
 }
+/* Rapport pour les parents, primaire : une ligne par composition (total des points, moyenne sur 10 ou 20) puis le détail des épreuves. */
+function reportPdfPrimary(s, from, to) {
+  const { jsPDF } = window.jspdf;
+  const list = state.assessments.filter((a) => a.studentId === s.id && isComposition(a) && a.date >= from && a.date <= to);
+  const { scale, groups } = compositionStats(s, list);
+  const overall = groups.reduce((n, g) => n + g.avg, 0) / groups.length;
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const W = 210, M = 16;
+  const dShort = (x) => fmtDate(x, { day: '2-digit', month: '2-digit', year: 'numeric' });
+  const dLong = (x) => fmtDate(x, { day: 'numeric', month: 'long', year: 'numeric' });
+  let y = 0;
+  const ensure = (h) => { if (y + h > 280) { doc.addPage(); y = 20; } };
+  doc.setFillColor(31, 61, 54); doc.rect(0, 0, W, 40, 'F');
+  doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(22);
+  doc.text('RAPPORT DE SUIVI', M, 18);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(11);
+  doc.text(pdfSafe(`Du ${dLong(from)} au ${dLong(to)}`), M, 28);
+  if (state.teacher) doc.text(pdfSafe(state.teacher), W - M, 28, { align: 'right' });
+  y = 54;
+  doc.setTextColor(110, 110, 110); doc.setFontSize(10); doc.text('Élève', M, y);
+  doc.setTextColor(30, 30, 30); doc.setFont('helvetica', 'bold'); doc.setFontSize(15);
+  doc.text(pdfSafe(`${s.name}${s.classe ? `  (${s.classe})` : ''}`), M, y + 7);
+  y += 20;
+  doc.setDrawColor(31, 61, 54); doc.setLineWidth(0.6); doc.roundedRect(M, y, W - 2 * M, 22, 2, 2);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(110, 110, 110);
+  doc.text('Moyenne des compositions', M + 5, y + 8);
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(18); doc.setTextColor(31, 61, 54);
+  doc.text(pdfSafe(`${nf1(overall)} / ${scale}`), M + 5, y + 17);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(60, 60, 60);
+  doc.text(pdfSafe(`${groups.length} composition${groups.length > 1 ? 's' : ''}`), W - M - 5, y + 17, { align: 'right' });
+  y += 34;
+  // évolution
+  const cols = { d: M + 62, t: M + 88, a: M + 122, e: W - M - 2 };
+  doc.setFillColor(235, 240, 237); doc.rect(M, y, W - 2 * M, 8, 'F');
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(9); doc.setTextColor(60, 60, 60);
+  doc.text('Composition', M + 2, y + 5.5); doc.text('Date', cols.d, y + 5.5); doc.text('Total', cols.t, y + 5.5);
+  doc.text(pdfSafe(`Moyenne /${scale}`), cols.a, y + 5.5); doc.text('Évolution', cols.e, y + 5.5, { align: 'right' });
+  y += 8;
+  groups.forEach((g, i) => {
+    ensure(11);
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(30, 30, 30);
+    doc.text(pdfSafe(doc.splitTextToSize(g.period ? g.period.name : 'Hors période', 58)[0]), M + 2, y + 6.5);
+    doc.setFont('helvetica', 'normal');
+    doc.text(pdfSafe(dShort(g.items[0].date)), cols.d, y + 6.5);
+    doc.text(pdfSafe(`${nf1(g.pts)} / ${nf1(g.max)}`), cols.t, y + 6.5);
+    doc.setFont('helvetica', 'bold'); doc.text(pdfSafe(nf1(g.avg)), cols.a, y + 6.5);
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(9);
+    const dlt = i ? g.avg - groups[i - 1].avg : null;
+    const th = scale / 40;
+    doc.text(pdfSafe(dlt === null ? '-' : dlt >= th ? `En hausse (+${nf1(dlt)})` : dlt <= -th ? `En baisse (${nf1(dlt)})` : 'Stable'), cols.e, y + 6.5, { align: 'right' });
+    doc.setDrawColor(220, 226, 222); doc.setLineWidth(0.2); doc.line(M, y + 10, W - M, y + 10);
+    y += 10;
+  });
+  y += 8;
+  ensure(20);
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(13); doc.setTextColor(31, 61, 54); doc.text('Détail des compositions', M, y); y += 8;
+  groups.forEach((g) => {
+    ensure(18 + g.items.length * 6);
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.setTextColor(30, 30, 30);
+    doc.text(pdfSafe(`${g.period ? g.period.name : 'Hors période'}  (${dShort(g.items[0].date)})`), M, y); y += 2;
+    doc.setDrawColor(31, 61, 54); doc.setLineWidth(0.5); doc.line(M, y, W - M, y); y += 5;
+    g.items.forEach((a) => {
+      ensure(7);
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(30, 30, 30);
+      doc.text(pdfSafe(a.subject), M, y);
+      doc.setFont('helvetica', 'bold'); doc.text(pdfSafe(`${nf1(a.score)} / ${nf1(a.maxScore)}`), W - M, y, { align: 'right' });
+      y += 5.5;
+    });
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(31, 61, 54);
+    doc.text(pdfSafe(`Total ${nf1(g.pts)} / ${nf1(g.max)}, moyenne ${nf1(g.avg)} / ${scale}`), W - M, y + 1, { align: 'right' });
+    y += 10;
+  });
+  const pages = doc.getNumberOfPages();
+  for (let p = 1; p <= pages; p++) {
+    doc.setPage(p); doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(130, 130, 130);
+    doc.text(doc.splitTextToSize(pdfSafe(`Moyenne = total des points divisé par le total des barèmes, ramené sur ${scale}. Ce document ne remplace pas le bulletin de l'établissement.`), W - 2 * M - 20), M, 289);
+    doc.text(`Page ${p}/${pages}`, W - M, 289, { align: 'right' });
+  }
+  return doc.output('blob');
+}
 function openReportForm(id) {
   const s = student(id);
   if (!s) return;
-  const mine = state.assessments.filter((a) => a.studentId === id);
-  if (!mine.length) { toast("Aucune évaluation à envoyer pour cet élève."); return; }
+  const prim = levelOf(s) === 'primaire';
+  const mine = state.assessments.filter((a) => a.studentId === id && (!prim || isComposition(a)));
+  if (!mine.length) { toast(prim ? 'Aucune composition à envoyer pour cet élève.' : "Aucune évaluation à envoyer pour cet élève."); return; }
   const m = monthOf(today());
   const [yy, mo] = m.split('-').map(Number);
   const presets = {
@@ -4122,20 +4632,25 @@ function openReportForm(id) {
     last: [isoDate(new Date(yy, mo - 2, 1)), isoDate(new Date(yy, mo - 1, 0))],
     all: [mine.map((a) => a.date).sort()[0], today()],
   };
+  const pers = periodsFor(levelOf(s)).filter((p) => p.start <= today());
+  pers.forEach((p, i) => { presets[`p${i}`] = [p.start, p.end < today() ? p.end : today()]; });
   openSheet(`Rapport de ${s.name}`, `
-    <div class="flex flex-wrap gap-2"><button type="button" class="btn" data-preset="month">Ce mois</button><button type="button" class="btn" data-preset="last">Mois dernier</button><button type="button" class="btn" data-preset="all">Tout</button></div>
+    <div class="flex flex-wrap gap-2"><button type="button" class="btn" data-preset="month">Ce mois</button><button type="button" class="btn" data-preset="last">Mois dernier</button><button type="button" class="btn" data-preset="all">Tout</button>${pers.map((p, i) => `<button type="button" class="btn" data-preset="p${i}">${esc(p.name)}</button>`).join('')}</div>
     <div class="grid grid-cols-2 gap-3">
       <label><span class="field-label">Du</span><input class="input" type="date" name="from" max="${today()}" value="${presets.month[0]}"></label>
       <label><span class="field-label">Au</span><input class="input" type="date" name="to" max="${today()}" value="${presets.month[1]}"></label>
     </div>
-    <label class="flex items-center gap-3 min-h-[44px]"><input type="checkbox" name="comments" style="width:22px;height:22px"><span>Inclure les commentaires pédagogiques</span></label>
-    <p class="text-sm text-muted">Les commentaires sont tes observations personnelles : relis-les avant de cocher.</p>
+    ${prim ? '<input type="checkbox" name="comments" hidden>' : `<label class="flex items-center gap-3 min-h-[44px]"><input type="checkbox" name="comments" style="width:22px;height:22px"><span>Inclure les commentaires pédagogiques</span></label>
+    <p class="text-sm text-muted">Les commentaires sont tes observations personnelles : relis-les avant de cocher.</p>`}
     <p class="font-semibold" id="rp-count" aria-live="polite"></p>
     <p class="err" data-err="x"></p>`,
   '<button type="submit" class="btn btn-primary">Créer le PDF</button>', (d, form) => {
     const f = form.elements;
     const inRange = () => (isDate(f.from.value) && isDate(f.to.value) ? mine.filter((a) => a.date >= f.from.value && a.date <= f.to.value) : []);
-    const count = () => { const n = inRange().length; $('#rp-count', d).textContent = `${n} évaluation${n > 1 ? 's' : ''} sur cette période.`; };
+    const count = () => {
+      const n = prim ? compositionStats(s, inRange()).groups.length : inRange().length;
+      $('#rp-count', d).textContent = prim ? `${n} composition${n > 1 ? 's' : ''} sur cette période.` : `${n} évaluation${n > 1 ? 's' : ''} sur cette période.`;
+    };
     count();
     form.addEventListener('input', count);
     $$('[data-preset]', d).forEach((b) => { b.onclick = () => { [f.from.value, f.to.value] = presets[b.dataset.preset]; count(); }; });
@@ -4143,10 +4658,10 @@ function openReportForm(id) {
       const err = $('[data-err=x]', d);
       err.textContent = '';
       if (!isDate(f.from.value) || !isDate(f.to.value) || f.from.value > f.to.value) { err.textContent = 'Choisis une période valide.'; return; }
-      if (!inRange().length) { err.textContent = "Aucune évaluation sur cette période."; return; }
+      if (!inRange().length) { err.textContent = prim ? "Aucune composition sur cette période." : "Aucune évaluation sur cette période."; return; }
       if (!window.jspdf) { err.textContent = "Le module PDF ne s'est pas chargé. Recharge l'application."; return; }
       let blob;
-      try { blob = reportPdf(s, f.from.value, f.to.value, f.comments.checked); } catch (e) { err.textContent = 'Impossible de créer le PDF.'; return; }
+      try { blob = prim ? reportPdfPrimary(s, f.from.value, f.to.value) : reportPdf(s, f.from.value, f.to.value, f.comments.checked); } catch (e) { err.textContent = 'Impossible de créer le PDF.'; return; }
       const slug = s.name.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '');
       await sharePdf(blob, `Rapport-${slug}-${f.from.value}_${f.to.value}.pdf`, `Rapport de suivi, ${s.name}`);
     });
@@ -4267,6 +4782,7 @@ function openExpenseForm(existing) {
    Basés sur l'heure réelle : ils restent justes si le téléphone ralentit
    l'application. L'alerte sonore n'est garantie qu'application ouverte.
    ===================================================================== */
+const TIMER_TITLE = { session: 'Séance', exercise: 'Exercice' };
 const defaultTimer = (min, label) => ({ total: min * 60000, left: min * 60000, endAt: 0, running: false, label });
 const Time = {
   session: defaultTimer(60, 'Séance'),
@@ -4280,6 +4796,10 @@ function restoreTimers() {
     const t = JSON.parse(localStorage.getItem(LS));
     if (t?.session && t?.exercise && t?.watch) Object.assign(Time, t);
   } catch { /* état par défaut */ }
+  for (const k of ['session', 'exercise']) {
+    const x = Time[k];
+    if (!x.running && x.left <= 0) { x.left = x.total; x.label = TIMER_TITLE[k]; } // décompte terminé : le nom de l'élève ne reste pas affiché
+  }
 }
 const paused = (t) => !t.running && t.left > 0 && t.left < t.total;
 const hhmm = (ms) => new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit' }).format(new Date(ms)).replace(':', ' h ');
@@ -4346,6 +4866,9 @@ async function notifyEnd(label) {
     else new Notification('Temps écoulé', opts);
   } catch { /* refusée par le système */ }
 }
+async function closeEndNotif() {
+  try { (await (await navigator.serviceWorker?.getRegistration())?.getNotifications({ tag: 'repetiteur-minuteur' }))?.forEach((n) => n.close()); } catch { /* facultatif */ }
+}
 async function askNotifications() {
   if (notifState() === 'absent') { toast("Notifications indisponibles. Sur iPhone, installe d'abord l'app sur l'écran d'accueil."); return; }
   const r = await Notification.requestPermission();
@@ -4394,37 +4917,67 @@ function ringAlarm(key) {
     <button type="button" class="btn btn-primary w-full max-w-xs text-lg" data-act="alarm-stop" autofocus>Arrêter l'alerte</button>
     <button type="button" class="btn w-full max-w-xs" data-act="alarm-more">Ajouter 5 minutes</button>`;
   if (!d.open) d.showModal();
-  startRinging();
-  if (document.hidden) notifyEnd(t.label);
+  /* Son de l'app : volume des médias. Notification : volume des notifications et mode silencieux du téléphone.
+     Si la notification est choisie mais impossible (autorisation absente), le son de l'app prend le relais : jamais d'alerte muette. */
+  const notifOk = notifState() === 'granted';
+  const useApp = state.alertMode !== 'notif' || !notifOk;
+  const useNotif = state.alertMode !== 'app' && notifOk;
+  if (useApp) startRinging(); else navigator.vibrate?.([500, 200, 500]);
+  if (useNotif) notifyEnd(t.label);
   renderTimers();
 }
 function stopAlarm() {
   stopRinging();
+  closeEndNotif();
   $('#alarm').close();
 }
 const timerBlock = (key, title, presets, field) => {
   const t = Time[key];
-  return `<section class="board grid gap-3" aria-label="${title}">
-    <div class="flex justify-between items-baseline gap-2"><h2 class="text-lg">${title}</h2>${t.label !== title ? `<span class="text-sm text-chalkdim truncate">${esc(t.label)}</span>` : ''}</div>
+  return `<section class="board grid gap-3" aria-label="${title}" data-board="${key}">
+    <div class="flex justify-between items-baseline gap-2"><h2 class="text-lg">${title}</h2><span class="text-sm text-chalkdim truncate" id="${key}-label" ${t.label !== title ? '' : 'hidden'}>${esc(t.label)}</span>
+      <button type="button" class="chalk-btn !min-h-[36px]" data-act="timer-full" data-key="${key}" aria-label="Plein écran">Plein écran</button></div>
     <div class="digits" role="timer" id="${key}-digits">${fmtTime(leftOf(t))}</div>
     <div class="meter" aria-hidden="true"><span id="${key}-meter"></span></div>
     <p class="text-sm font-semibold text-chalkdim" id="${key}-end"></p>
-    <div class="flex flex-wrap gap-2 items-center">${presets.map((m) => `<button type="button" class="chalk-btn ${t.total === m * 60000 ? 'on' : ''}" data-act="timer-set" data-key="${key}" data-min="${m}">${m} min</button>`).join('')}
+    <div class="flex flex-wrap gap-2 items-center tfs-hide">${presets.map((m) => `<button type="button" class="chalk-btn ${t.total === m * 60000 ? 'on' : ''}" data-act="timer-set" data-key="${key}" data-min="${m}">${m} min</button>`).join('')}
       <label class="flex items-center gap-1.5"><span class="sr-only">Durée libre en minutes</span><input class="chalk-input" id="${field}" inputmode="numeric" placeholder="Libre" autocomplete="off"></label>
       <button type="button" class="chalk-btn" data-act="timer-custom" data-key="${key}" data-field="${field}">OK</button></div>
-    <p class="text-sm font-semibold" id="${field}-err" role="alert"></p>
+    <p class="text-sm font-semibold tfs-hide" id="${field}-err" role="alert"></p>
     <div class="grid grid-cols-2 gap-2">
       <button type="button" class="chalk-btn on" id="${key}-go" data-act="timer-toggle" data-key="${key}"></button>
       <button type="button" class="chalk-btn" data-act="timer-reset" data-key="${key}">Réinitialiser</button></div></section>`;
 };
+/* Plein écran : le minuteur choisi prend tout l'écran (dans l'app ; un site web ne peut pas passer au-dessus des autres applications). */
+function applyFs(key) {
+  const on = !!key;
+  document.body.classList.toggle('tfs', on);
+  $$('.board').forEach((b) => {
+    b.classList.toggle('fs-on', on && b.dataset.board === key);
+    const btn = $('[data-act=timer-full]', b);
+    if (btn) btn.textContent = on && b.dataset.board === key ? 'Quitter le plein écran' : 'Plein écran';
+  });
+}
+let fsKey = null;
+function setFullscreen(key) {
+  fsKey = key || null;
+  applyFs(fsKey);
+  try {
+    if (fsKey && !document.fullscreenElement) document.documentElement.requestFullscreen?.({ navigationUI: 'hide' })?.catch(() => {});
+    else if (!fsKey && document.fullscreenElement) document.exitFullscreen?.()?.catch(() => {});
+  } catch { /* l'affichage plein écran de l'app fonctionne même sans l'API du navigateur */ }
+}
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && fsKey) { fsKey = null; applyFs(null); } });
 function viewTimers(root) {
   root.innerHTML = `<div class="px-4 grid gap-3">
     ${timerBlock('session', 'Séance', [60, 90], 'session-free')}
     ${timerBlock('exercise', 'Exercice', [5, 15, 30], 'exercise-free')}
-    <section class="board grid gap-3" aria-label="Chronomètre"><h2 class="text-lg">Chronomètre</h2>
+    <section class="board grid gap-3" aria-label="Chronomètre" data-board="watch"><div class="flex justify-between items-baseline gap-2"><h2 class="text-lg">Chronomètre</h2><button type="button" class="chalk-btn !min-h-[36px]" data-act="timer-full" data-key="watch" aria-label="Plein écran">Plein écran</button></div>
       <div class="digits" role="timer" id="watch-digits">${fmtTime(watchOf(), true)}</div>
       <div class="grid grid-cols-2 gap-2"><button type="button" class="chalk-btn on" id="watch-go" data-act="watch-toggle"></button><button type="button" class="chalk-btn" data-act="watch-reset">Réinitialiser</button></div></section>
     <section class="card grid gap-3"><h2 class="text-lg">Alerte de fin</h2>
+      <fieldset><legend class="field-label">Alerte par</legend><div class="seg text-sm">
+        ${[['app', "Son de l'app"], ['notif', 'Notification'], ['both', 'Les deux']].map(([v, l]) => `<label class="relative"><input type="radio" name="alertmode" value="${v}" ${state.alertMode === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></fieldset>
+      <p class="text-sm text-muted">Son de l'app : suit le volume des médias. Notification : suit le volume des notifications et le mode silencieux du téléphone, avec le son par défaut du téléphone. « Les deux » te prévient même si le volume des médias est à zéro.${state.alertMode !== 'app' && notifState() !== 'granted' ? ' Les notifications ne sont pas activées : en attendant, le son de l\'app est utilisé.' : ''}</p>
       <label><span class="field-label">Sonnerie</span><select class="input" id="sound-pick">${Object.entries(SOUNDS).map(([k, l]) => `<option value="${k}" ${k === state.sound ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
       <button type="button" class="btn" data-act="sound-test">Tester le son (3 secondes)</button>
       ${{ granted: "<p>Notifications activées : tu es aussi prévenu si tu quittes l'app pendant le décompte.</p>",
@@ -4434,14 +4987,18 @@ function viewTimers(root) {
     </section>
     <p class="text-sm text-muted">Monte le volume des médias avant la séance : la sonnerie suit ce volume, pas celui des appels. Sur iPhone, le mode silencieux peut la couper. L'écran reste allumé pendant le décompte si le téléphone l'autorise ; écran verrouillé, l'alerte et la notification peuvent être retardées.</p>
   </div>`;
+  $$('[name=alertmode]', root).forEach((r) => r.addEventListener('change', async (e) => { state.alertMode = e.target.value; await DB.setMeta('alertMode', state.alertMode); toast('Alerte enregistrée.'); render(); }));
   $('#sound-pick', root).onchange = async (e) => { state.sound = e.target.value; await DB.setMeta('sound', state.sound); startRinging(state.sound, 2500); };
   renderTimers();
+  if (fsKey) applyFs(fsKey);
 }
 function renderTimers() {
   for (const k of ['session', 'exercise']) {
     const t = Time[k];
     const dg = $(`#${k}-digits`);
     if (!dg) continue;
+    const lb = $(`#${k}-label`);
+    if (lb) { if (lb.textContent !== t.label) lb.textContent = t.label; lb.hidden = t.label === TIMER_TITLE[k]; }
     const left = leftOf(t);
     const txt = fmtTime(left);
     if (dg.textContent !== txt) dg.textContent = txt;
@@ -4698,6 +5255,7 @@ function viewDashboard(root) {
   }
   upcoming.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
   const next = upcoming[0];
+  const dlList = [...pendingDeadlines(), ...upcomingDeadlines().filter((d) => daysUntil(d.date) <= 45)];
   const hr = new Date().getHours();
   const hello = hr < 12 ? 'Bonjour' : hr < 18 ? 'Bon après-midi' : 'Bonsoir';
   const dayIcon = hr >= 18 || hr < 5 ? 'moon' : 'sun';
@@ -4818,12 +5376,18 @@ function viewDashboard(root) {
                 <p class="text-sm text-muted">${esc(next.date === t ? "Aujourd'hui" : dayLong(next.date))} à ${esc(next.time.replace(':', ' h '))} · ${next.duration} min</p>
               </div>
             </div>
-            ${focusHtml(student(next.studentId), next.date)}
+            ${focusHtml(student(next.studentId), next.date)}${deadlineFocusHtml(student(next.studentId), next.date)}
           </div>
           ${upcoming.length > 1 ? `
             <div class="border-t border-line pt-2 grid gap-2">
               ${upcoming.slice(1, 4).map((s) => `<div class="flex justify-between gap-3 text-sm"><span class="truncate">${esc(s.studentName)}</span><span class="text-muted whitespace-nowrap">${esc(dayShort(s.date))}, ${esc(s.time)}</span></div>`).join('')}
             </div>` : ''}` : `<p class="text-sm text-muted">Aucun cours programmé pour les sept prochains jours.</p>`}
+      </section>
+
+      <section class="card grid gap-3">
+        <div><h2 class="text-lg font-bold">Évaluations à venir</h2><p class="text-sm text-muted">Devoirs et compositions à préparer avec tes élèves</p></div>
+        ${dlList.length ? `<div>${dlList.slice(0, 8).map((d) => deadlineRowHtml(d, 'dash')).join('')}${dlList.length > 8 ? `<p class="text-sm text-muted pt-2">Et ${dlList.length - 8} autre(s), dans la fiche de chaque élève.</p>` : ''}</div>` : '<p class="text-sm text-muted">Aucune évaluation prévue.</p>'}
+        <button type="button" class="btn" data-act="deadline-new" data-id="">${icon('plus')}Ajouter une évaluation à venir</button>
       </section>
 
       <section class="grid grid-cols-2 gap-2">
@@ -4843,6 +5407,90 @@ function billingExample() {
   const due = `${state.billing === 'apres' ? addMonths(m, 1) : m}-05`;
   return `Exemple avec le 5 comme jour d'échéance : les cours de ${monthLong(m).split(' ')[0]} sont dus le ${fmtDate(due, { day: 'numeric', month: 'long' })} et passent en retard le lendemain.`;
 }
+/* ===== Périodes de l'année : trimestres (collège, lycée) et compositions (primaire) ===== */
+const levelsText = (p) => p.levels.map((l) => LEVELS[l]).join(', ');
+function periodsSectionHtml() {
+  const list = [...state.periods].sort((a, b) => a.start.localeCompare(b.start));
+  return `<section class="card grid gap-3"><h2 class="text-lg">Périodes de l'année</h2>
+    <p class="text-sm text-muted">Trimestres au collège et au lycée, compositions au primaire. Chaque note est classée dans la période qui contient sa date.</p>
+    ${list.length ? `<div>${list.map((p) => `<button type="button" class="w-full text-left py-2 border-b border-line last:border-0" data-act="period-open" data-id="${esc(p.id)}"><span class="font-semibold block">${esc(p.name)}</span><span class="text-sm text-muted block">${esc(periodRange(p))}, ${esc(levelsText(p))}</span></button>`).join('')}</div>` : '<p class="text-muted">Aucune période définie.</p>'}
+    <button type="button" class="btn btn-primary" data-act="period-new">${icon('plus')}Ajouter une période</button>
+    <button type="button" class="btn" data-act="period-trimestres">Créer les 3 trimestres 2026-2027</button>
+    <button type="button" class="btn" data-act="period-shift">Reprendre l'année précédente, décalée d'un an</button>
+    <p class="text-sm text-muted">Les dates des trimestres viennent d'un article de presse (Koaci, 4 septembre 2026), pas d'un texte officiel : vérifie-les avant de t'y fier. Elles restent modifiables.</p></section>`;
+}
+function openPeriodForm(existing) {
+  const p0 = existing || {};
+  openSheet(existing ? 'Modifier la période' : 'Nouvelle période', `
+    <label><span class="field-label">Nom</span><input class="input" name="name" autocomplete="off" placeholder="Ex. Trimestre 1, Composition d'octobre" value="${esc(p0.name)}"></label>
+    <div class="grid grid-cols-2 gap-3">
+      <label><span class="field-label">Début</span><input class="input" type="date" name="start" value="${esc(p0.start)}"></label>
+      <label><span class="field-label">Fin</span><input class="input" type="date" name="end" value="${esc(p0.end)}"></label>
+    </div>
+    <fieldset class="grid gap-1"><legend class="field-label">Niveaux concernés</legend>
+      ${Object.entries(LEVELS).map(([k, v]) => `<label class="flex items-center gap-3 min-h-[44px]"><input type="checkbox" data-lv value="${k}" style="width:22px;height:22px" ${(existing ? p0.levels : ['college', 'lycee']).includes(k) ? 'checked' : ''}><span>${v}</span></label>`).join('')}</fieldset>
+    <p class="err" data-err="x"></p>`,
+  `<div class="grid gap-2" style="width:100%"><button type="submit" class="btn btn-primary">Enregistrer</button>${existing ? '<button type="button" class="btn btn-danger" id="pd-del">Supprimer</button>' : ''}<button type="button" class="btn" data-close>Annuler</button></div>`, (d, form) => {
+    const f = form.elements;
+    if (!existing) f.name.focus();
+    if (existing) $('#pd-del', d).onclick = async () => {
+      await DB.del('periods', p0.id);
+      closeSheet(); await load(); render();
+      toast('Période supprimée. Les notes restent, classées « Hors période ».', { label: 'Annuler', run: async () => { await DB.put('periods', p0); await load(); render(); toast('Période restaurée.'); } });
+    };
+    form.addEventListener('submit', async () => {
+      const err = $('[data-err=x]', d);
+      err.textContent = '';
+      const name = f.name.value.trim();
+      const levels = $$('[data-lv]:checked', d).map((c) => c.value);
+      if (!name) { err.textContent = 'Saisis le nom.'; return; }
+      if (!isDate(f.start.value) || !isDate(f.end.value) || f.start.value > f.end.value) { err.textContent = 'Vérifie les dates : le début doit précéder la fin.'; return; }
+      if (!levels.length) { err.textContent = 'Coche au moins un niveau.'; return; }
+      const rec = { id: p0.id || uid(), name, start: f.start.value, end: f.end.value, levels };
+      const c = periodConflict(rec);
+      if (c) { err.textContent = `Chevauche « ${c.name} » (${periodRange(c)}) pour un même niveau.`; return; }
+      await DB.put('periods', rec);
+      closeSheet(); await load(); render();
+      toast('Période enregistrée.');
+    });
+  });
+}
+async function createTrimestres() {
+  const added = [];
+  let skipped = 0;
+  for (const [name, start, end] of TRIMESTRES) {
+    const rec = { id: uid(), name, start, end, levels: ['college', 'lycee'] };
+    if (periodConflict(rec, [...state.periods, ...added])) { skipped++; continue; }
+    added.push(rec);
+  }
+  if (!added.length) { toast('Ces trimestres existent déjà, ou chevauchent des périodes existantes.'); return; }
+  await DB.batch((o) => added.forEach((p) => o('periods').put(p)));
+  await load(); render();
+  toast(`${added.length} trimestre${added.length > 1 ? 's' : ''} créé${added.length > 1 ? 's' : ''}${skipped ? `, ${skipped} ignoré${skipped > 1 ? 's' : ''} (chevauchement)` : ''}.`);
+}
+function openPeriodShift() {
+  if (!state.periods.length) { toast("Aucune période à reprendre. Crée d'abord celles de cette année."); return; }
+  const sorted = [...state.periods].sort((a, b) => a.start.localeCompare(b.start));
+  const last = sorted.at(-1);
+  const group = sorted.filter((p) => parseDate(last.start) - parseDate(p.start) < 300 * 864e5);
+  openSheet("Reprendre l'année précédente", `<p>Ces ${group.length} période(s) seront copiées avec un an de plus. Celles qui chevauchent une période existante sont ignorées.</p>
+    <div>${group.map((p) => `<p class="py-1 border-b border-line last:border-0"><b>${esc(p.name)}</b><span class="text-sm text-muted block">${esc(periodRange(p))} → ${esc(periodRange({ start: shiftYear(p.start), end: shiftYear(p.end) }))}</span></p>`).join('')}</div>`,
+  '<button type="button" class="btn" data-close>Annuler</button><button type="submit" class="btn btn-primary">Copier</button>', (d, form) => {
+    form.addEventListener('submit', async () => {
+      const added = [];
+      for (const p of group) {
+        const rec = { id: uid(), name: p.name, start: shiftYear(p.start), end: shiftYear(p.end), levels: [...p.levels] };
+        if (!periodConflict(rec, [...state.periods, ...added])) added.push(rec);
+      }
+      closeSheet();
+      if (!added.length) { toast('Rien à copier : ces périodes existent déjà.'); return; }
+      await DB.batch((o) => added.forEach((p) => o('periods').put(p)));
+      await load(); render();
+      toast(`${added.length} période${added.length > 1 ? 's' : ''} copiée${added.length > 1 ? 's' : ''}.`);
+    });
+  });
+}
+
 function viewSettings(root) {
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
@@ -4858,6 +5506,7 @@ function viewSettings(root) {
       <fieldset><legend class="field-label">Thème</legend><div class="seg text-sm">
         ${[['auto', 'Automatique'], ['light', 'Clair'], ['dark', 'Sombre']].map(([v, l]) => `<label class="relative"><input type="radio" name="theme" value="${v}" ${themePref() === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></fieldset>
       <p class="text-sm text-muted">Automatique suit le réglage de ton téléphone. L'œil en haut de l'écran masque ou affiche les montants.</p></section>
+    ${periodsSectionHtml()}
     <section class="card grid gap-3"><h2 class="text-lg">Code de verrouillage</h2>
       ${lockCfg() ? `<p>Actif : l'app se verrouille au lancement et après 1 minute passée hors de l'app.</p>
         <button type="button" class="btn" data-act="lock-now">Verrouiller maintenant</button>
@@ -4884,7 +5533,7 @@ function viewSettings(root) {
       <label class="btn" for="import-audio">Restaurer les explications</label><input class="sr-only" type="file" id="import-audio" accept=".json,application/json">
       <p class="text-sm text-muted" id="quota"></p></section>
     <section class="card grid gap-3"><h2 class="text-lg">Effacement</h2><button type="button" class="btn btn-danger" data-act="erase">Effacer toutes les données</button></section>
-    <p class="text-sm text-muted">Répétiteur, version 1.4</p></div>`;
+    <p class="text-sm text-muted">Répétiteur, version 1.5</p></div>`;
   $$('[name=theme]', root).forEach((r) => r.addEventListener('change', (e) => setTheme(e.target.value)));
   $('#teacher', root).addEventListener('change', async (e) => { await DB.setMeta('teacher', e.target.value.trim()); state.teacher = e.target.value.trim(); toast('Nom enregistré.'); });
   $('#import', root).addEventListener('change', importFile);
@@ -4972,7 +5621,7 @@ function readEnc(form) {
 }
 function openDataExport() {
   openSheet('Sauvegarder les données', `
-    <p>${state.students.length} élève(s), ${state.payments.length} versement(s), ${state.assessments.length} évaluation(s), ${state.expenses.length} dépense(s).</p>
+    <p>${state.students.length} élève(s), ${state.payments.length} versement(s), ${state.assessments.length} évaluation(s), ${state.expenses.length} dépense(s), ${state.periods.length} période(s), ${state.deadlines.length} évaluation(s) à venir.</p>
     ${encFields()}
     <p class="err" data-err="x"></p>`,
   '<button type="submit" class="btn btn-primary">Créer la sauvegarde</button>', (d, form) => {
@@ -4993,9 +5642,9 @@ function openDataExport() {
 }
 async function exportData(pw) {
   const payload = {
-    app: 'repetiteur', version: 2, exportedAt: new Date().toISOString(), teacher: state.teacher,
+    app: 'repetiteur', version: 3, exportedAt: new Date().toISOString(), teacher: state.teacher,
     students: state.students, sessions: state.sessions, payments: state.payments,
-    assessments: state.assessments, expenses: state.expenses,
+    assessments: state.assessments, expenses: state.expenses, periods: state.periods, deadlines: state.deadlines,
   };
   let blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   if (pw) blob = await encryptBlob(blob, pw, 'data');
@@ -5138,7 +5787,7 @@ async function importFile(e) {
     if (text === null) return;
     r = parseBackup(text);
   } catch { closeSheet(); toast("Ce fichier n'est pas une sauvegarde Répétiteur. Rien n'a été modifié."); return; }
-  openSheet('Remplacer les données ?', `<p>Le fichier contient <b>${r.students.length}</b> élève(s), <b>${r.sessions.length}</b> séance(s) pointée(s), <b>${r.payments.length}</b> versement(s), <b>${r.assessments.length}</b> évaluation(s) et <b>${r.expenses.length}</b> dépense(s).${r.rejected ? ` ${r.rejected} ligne(s) illisible(s) seront ignorées.` : ''}</p>
+  openSheet('Remplacer les données ?', `<p>Le fichier contient <b>${r.students.length}</b> élève(s), <b>${r.sessions.length}</b> séance(s) pointée(s), <b>${r.payments.length}</b> versement(s), <b>${r.assessments.length}</b> évaluation(s) et <b>${r.expenses.length}</b> dépense(s)${r.hasPeriods ? `, <b>${r.periods.length}</b> période(s)` : ''}${r.hasDeadlines ? ` et <b>${r.deadlines.length}</b> évaluation(s) à venir` : ''}.${r.rejected ? ` ${r.rejected} ligne(s) illisible(s) seront ignorées.` : ''}</p>
     <p>Les données actuelles du téléphone (${state.students.length} élève(s), ${state.payments.length} versement(s)) seront <b>remplacées</b>. Les explications enregistrées des élèves présents dans le fichier sont conservées.</p>`,
   '<button type="button" class="btn" data-close>Annuler</button><button type="submit" class="btn btn-primary">Remplacer</button>', (d, form) => {
     form.addEventListener('submit', async () => {
@@ -5147,6 +5796,10 @@ async function importFile(e) {
           // CORRECTION : on restaure aussi les évaluations et les dépenses.
           for (const n of ['students', 'sessions', 'payments', 'assessments', 'expenses']) { o(n).clear(); r[n].forEach((x) => o(n).put(x)); }
           const keep = new Set(r.students.map((x) => x.id));
+          // Une sauvegarde plus ancienne ne contient ni périodes ni échéances : on garde celles du téléphone.
+          if (r.hasPeriods) { o('periods').clear(); r.periods.forEach((x) => o('periods').put(x)); }
+          if (r.hasDeadlines) { o('deadlines').clear(); r.deadlines.forEach((x) => o('deadlines').put(x)); }
+          else state.deadlines.filter((x) => !keep.has(x.studentId)).forEach((x) => o('deadlines').delete(x.id));
           state.recordings.filter((x) => !keep.has(x.studentId)).forEach((x) => { o('recordings').delete(x.id); o('audio').delete(x.id); });
           o('meta').put(r.teacher, 'teacher');
         });
@@ -5186,7 +5839,26 @@ const ACTIONS = {
   report: (d) => openMakeupForm(d.id, 'report'),
   'makeup-plan': (d) => openMakeupForm(d.id, 'makeup'),
   'makeup-waive': async (d) => { await DB.put('sessions', { ...findSession(d.id), waived: true }); await load(); render(); toast('Séance retirée des rattrapages.'); },
-  note: (d) => openNote(d.id),
+  note: (d) => openNote(d.id, { from: d.from }),
+  'composition-new': (d) => openCompositionForm(d.id),
+  'composition-edit': (d) => openCompositionForm(d.id, { period: d.period, date: d.date }),
+  'deadline-new': (d) => openDeadlineForm(d.id || '', null, { from: $('#sheet').open ? 'fiche' : 'dash' }),
+  'deadline-open': (d) => { const x = state.deadlines.find((y) => y.id === d.id); if (x) openDeadlineForm(x.studentId, x, { from: d.from }); },
+  'deadline-grade': (d) => gradeDeadline(d.id),
+  'deadline-dismiss': async (d) => {
+    const x = state.deadlines.find((y) => y.id === d.id);
+    if (!x) return;
+    const scroll = $('#sheet .sheet-body')?.scrollTop || 0;
+    await markDeadline(x.id, { dismissed: true });
+    render();
+    if (d.from === 'fiche') openStudent(x.studentId, { scroll });
+    toast('Évaluation écartée.', { label: 'Annuler', run: async () => { await markDeadline(x.id, { dismissed: false }); render(); if ($('#sheet').open && $('#sheet-title')?.textContent === student(x.studentId)?.name) openStudent(x.studentId, { scroll }); } });
+  },
+  'period-new': () => openPeriodForm(),
+  'period-open': (d) => { const x = state.periods.find((y) => y.id === d.id); if (x) openPeriodForm(x); },
+  'period-trimestres': createTrimestres,
+  'period-shift': openPeriodShift,
+  'go-settings': () => { closeSheet(); setTimeout(() => { location.hash = '#reglages'; }, 80); },
   'session-new': () => {
     if (!activeStudents().length) { toast("Ajoute d'abord un élève."); return; }
     openSessionForm();
@@ -5226,7 +5898,8 @@ const ACTIONS = {
   'pay-edit': (d) => openPayForm(state.payments.find((p) => p.id === d.id)),
   exempt: (d) => toggleExempt(d.id, d.month),
   'timer-toggle': (d) => (Time[d.key].running ? pauseTimer(d.key) : startTimer(d.key)),
-  'timer-reset': (d) => setTimer(d.key, Time[d.key].total / 60000),
+  'timer-reset': (d) => setTimer(d.key, Time[d.key].total / 60000, TIMER_TITLE[d.key]),
+  'timer-full': (d) => setFullscreen(fsKey === d.key ? null : d.key),
   'timer-set': (d) => { setTimer(d.key, Number(d.min), d.key === 'session' ? 'Séance' : 'Exercice'); },
   'timer-custom': (d) => {
     const input = $(`#${d.field}`);
@@ -5243,7 +5916,7 @@ const ACTIONS = {
     saveTimers(); syncWakeLock(); renderTimers();
   },
   'watch-reset': () => { Time.watch = { elapsed: 0, startedAt: 0, running: false }; saveTimers(); syncWakeLock(); renderTimers(); },
-  'alarm-stop': () => { const k = $('#alarm').dataset.key; stopAlarm(); Time[k].left = Time[k].total; saveTimers(); renderTimers(); },
+  'alarm-stop': () => { const k = $('#alarm').dataset.key; stopAlarm(); Time[k].left = Time[k].total; Time[k].label = TIMER_TITLE[k]; saveTimers(); renderTimers(); },
   'alarm-more': () => { const k = $('#alarm').dataset.key; stopAlarm(); Time[k].left = 300000; if (Time[k].total < 300000) Time[k].total = 300000; startTimer(k); },
   'sound-test': () => startRinging(state.sound, 3000),
   'notif-ask': askNotifications,
@@ -5282,6 +5955,7 @@ function route() {
   const h = location.hash.slice(1);
   const next = VIEWS[h] ? h : 'accueil';
   const changed = next !== state.view;
+  if (changed && fsKey) setFullscreen(null);
   state.view = next;
   render();
   if (changed) { scrollTo(0, 0); $('#title').focus({ preventScroll: true }); }
